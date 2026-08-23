@@ -1,0 +1,232 @@
+---
+title: "SSPE"
+author: '25162518'
+date: "2026-07-25"
+output: html_document
+---
+
+
+```{r}
+# Simulation
+library(GJRM)
+library(copula)
+library(gamlss)
+library(gamlss.add)
+library(parallel)
+library(RhpcBLASctl)
+library(pbmcapply)
+
+# Analysis
+library(dplyr)
+```
+
+# Data generation
+```{r}
+data.gen.N <- function(n, cor.cov, theta.para, FAM, b = 1, sigma = 0) {
+  
+  p <- ncol(cor.cov)
+  cov <- rMVN(n, rep(0, p), cor.cov)
+  cov <- pnorm(cov)
+ 
+  z1 <- cov[, 1]
+  z2 <- cov[, 2]
+  z3 <- cov[, 3]
+  
+  # parameters
+  eta_mu1 <- b*(z1 - 0.5) + b*(z2 - 0.5)
+  eta_mu2 <- b*(z2 - 0.5) + b*(z3 - 0.5)
+ 
+  eta_sigma1 <- sigma
+  eta_sigma2 <- sigma
+ 
+  # Copula family
+  if( FAM %in% c("clayton", "gumbel", "joe", "frank") ) 
+     Cop <- archmCopula(family = FAM, dim = 2, param = theta.para) # archimedean copulas (Clayton, Gumbel, Joe, Frank)
+   else 
+     Cop <- ellipCopula(family = FAM, dim = 2, param = theta.para, df = 4) # elliptical copulas (Normal, t)
+   
+  speclist1 <- list(mean = eta_mu1, sd = exp(eta_sigma1))
+  speclist2 <- list(mean = eta_mu2, sd = exp(eta_sigma2))
+ 
+  spec <- mvdc(copula = Cop, margins = c("norm", "norm"),
+               paramMargins = list(speclist1, speclist2))
+ 
+  Y <- rMvdc(n, spec)
+ 
+  data.frame(Y1 = Y[, 1], Y2 = Y[, 2], z1 = z1, z2 = z2, z3 = z3)
+}
+```
+
+# Tau to theta 
+```{r}
+# creating empty copula, without specifying dependence value
+cop_obj <- list(N = normalCopula(dim = 2), 
+                T = tCopula(dim = 2, df = 4),
+                C0 = claytonCopula(dim = 2), 
+                G0 = gumbelCopula(dim = 2),
+                J0 = joeCopula(dim = 2),
+                F = frankCopula(dim = 2))
+
+# link function: tau -> theta
+theta <- function(fam, tau) iTau(cop_obj[[fam]], tau)
+```
+
+# Predictive performance metric
+```{r}
+# SSPE
+SSPE <- function(y, y.hat) sum((y - y.hat)^2, na.rm = TRUE)
+
+# QPE
+cond.q <- function(out, eq, cond.val, newdata, alpha, search){
+  if(eq == 1){
+    f <- function(y1){
+      copula.prob(out, y1 = y1, y2 = cond.val, newdata = newdata, joint = TRUE, cond = 2, n.sim = 2)$pr - alpha
+      # cond = 2: conditioning with respect to second margin P(sbp|dbp = cond.val)
+    }
+  } else {
+    f <- function(y2){
+      copula.prob(out, y1 = cond.val, y2 = y2, newdata = newdata, joint = TRUE, cond = 1, n.sim = 2)$pr - alpha   
+      # cond = 1: conditioning with respect to first margin  P(dbp|sbp = cond.val)
+    }
+  }
+  
+  raiz <- uniroot(f, interval = search, tol = 1e-4)
+  raiz$root
+}
+
+QPE <- function(Y, Y.hat, alpha){
+  error <- Y - Y.hat
+  loss <- ifelse(error >= 0, alpha*abs(error), (1 - alpha)*abs(error))
+  sum(loss, na.rm = TRUE)
+}
+```
+
+# Complete simulation
+
+## Data simulation
+```{r}
+blas_set_num_threads(1)
+
+# set up
+fam_map <- c(N = "normal", T = "t", C0 = "clayton", G0 = "gumbel", F = "frank")
+
+# factors
+n <- 500
+tau_val <- c(0.3, 0.7)
+sigma_val <- c(0, 1)
+true_cop <- c("N", "T", "C0", "G0", "F")
+cand_cop <- c("N", "T", "C0", "G0", "F")
+
+replicates <- 250
+
+# combination
+grid.final <- expand.grid(tau = tau_val, sigma = sigma_val, true = true_cop, r = 1:replicates, stringsAsFactors = FALSE)
+
+# Covariance matrix
+cor.cov <- matrix(0, nrow = 3, ncol = 3); diag(cor.cov) <- 1
+
+# Data simulation for each combination
+data.simulation <- function(idx) {
+  set.seed(25162518 + idx)
+  tau <- grid.final$tau[idx]
+  sigma <- grid.final$sigma[idx]
+  true <- grid.final$true[idx]
+  
+  dat <- data.gen.N(n = n, cor.cov = cor.cov, theta.para = theta(true, tau), FAM = fam_map[[true]], sigma = sigma)
+  
+  list(tau = tau, sigma = sigma, true = true, dataset = dat)
+}
+
+n_cores <- max(1, parallel::detectCores() - 1)
+data.list <- pbmclapply(seq_len(nrow(grid.final)), data.simulation, mc.cores = n_cores, mc.set.seed = FALSE)
+```
+
+
+## SSPE
+```{r}
+# factors
+cand_cop <- c("N", "T", "C0", "G0", "F")
+
+run.one.sspe <- function(idx) {
+  set.seed(25162518 + idx)
+  
+  # factors
+  tau <- data.list[[idx]]$tau
+  sigma <- data.list[[idx]]$sigma
+  true <- data.list[[idx]]$true
+  
+  # equation
+  eq1 <- Y1 ~ s(z1) + s(z2)
+  eq2 <- Y2 ~ s(z2) + s(z3)
+  fl  <- list(eq1, eq2)
+  
+  # dataset and variance
+  dat <- data.list[[idx]]$dataset
+  # Standardize according to prediction error scale
+  var.error <- exp(sigma)^2  # SSPE uses variance
+  
+  aic_value <- setNames(rep(NA, length(cand_cop)), cand_cop)
+  sspe_y1 <- setNames(rep(NA, length(cand_cop)), cand_cop)
+  sspe_y2 <- setNames(rep(NA, length(cand_cop)), cand_cop)
+  sspe_value <- setNames(rep(NA, length(cand_cop)), cand_cop)
+
+  for (cand in cand_cop) {
+    # Model fitting
+    out <- try(do.call(gjrm, list(fl, data = dat, margins = c("N", "N"), copula = cand, model = "B")), silent = TRUE)
+    if (inherits(out, "try-error")) next
+    
+    aic_value[cand] <- AIC(out)
+    
+    ## Conditional Mean -> SSPE
+    Y1.mean.hat <- sapply(1:nrow(dat), function(i) {
+      tryCatch(
+        cond.mv(out, eq = 1, y2 = dat$Y2[i], newdata = dat[i, c("z1", "z2", "z3")], fun = "mean", n.sim = 2)$res["mean"],
+        error = function(e) NA
+      )
+    })
+    
+    Y2.mean.hat <- sapply(1:nrow(dat), function(i) {
+      tryCatch(
+        cond.mv(out, eq = 2, y1 = dat$Y1[i], newdata = dat[i, c("z1", "z2", "z3")], fun = "mean", n.sim = 2)$res["mean"],
+        error = function(e) NA
+      )
+    })
+    sspe_y1[cand] <- SSPE(dat$Y1, Y1.mean.hat)
+    sspe_y2[cand] <- SSPE(dat$Y2, Y2.mean.hat)
+    sspe_value[cand] <- (sspe_y1[cand]/var.error) + (sspe_y2[cand]/var.error) 
+  }
+  
+  # Family selected by metric
+  AIC_selected  <- if (all(is.na(aic_value)))  NA else names(which.min(aic_value))
+  SSPE_selected <- if (all(is.na(sspe_value))) NA else names(which.min(sspe_value))
+  
+  data.frame(
+    tau = tau, sigma = sigma, true_cop = true,
+    t(aic_value), t(sspe_y1), t(sspe_y2), t(sspe_value),
+    aic_selected = AIC_selected, sspe_selected = SSPE_selected
+  )
+}
+
+# Run simulation
+n_cores <- max(1, parallel::detectCores() - 1)
+final.list.sspe <- pbmclapply(seq_len(nrow(grid.final)), run.one.sspe, mc.cores = n_cores, mc.set.seed = FALSE)
+
+failed <- sapply(final.list.sspe, function(x) !is.data.frame(x))
+if (any(failed)) warning(sum(failed), " of ", length(failed), " tasks failed and were dropped")
+
+# Output
+final.output.sspe <- do.call(rbind, final.list.sspe[!failed])
+
+names(final.output.sspe) <- c(
+  "tau", "sigma", "True family",
+  paste0("AIC_", cand_cop),
+  paste0("SSPE1_", cand_cop),
+  paste0("SSPE2_", cand_cop),
+  paste0("SSPE_", cand_cop),
+  "AIC selection", "SSPE selection"
+)
+
+saveRDS(final.output.sspe, "final.output.sspe.rds")
+```
+
+
